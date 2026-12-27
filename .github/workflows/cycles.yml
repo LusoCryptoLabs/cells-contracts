@@ -1,0 +1,180 @@
+name: cycles
+
+# The cycle cost of each pull request, for information: never a failing check.
+#
+# The transactions the ckb-testtool suite verifies are replayed in ckb-debugger
+# with the contracts built from the pull request and from its base, and the
+# per-script change goes to the job summary and to an artifact. This job runs
+# the pull request's code, so it has a read-only token and posts nothing:
+# cycles-comment.yml, on workflow_run, posts the artifact as the PR comment.
+#
+# Nothing here is committed back. The steps below change the checkout only on
+# the runner: they make each `verify_tx` in tests/tests also write its
+# transaction as a ckb-debugger mock, and generate a cycles.json from those.
+
+on:
+  pull_request:
+    paths:
+      - "contracts/**"
+      - "crates/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Makefile"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/workflows/cycles.yml"
+
+permissions: {}
+
+concurrency:
+  group: cycles-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    # As in test.yml: clang builds ckb-std's C shim for the RISC-V target.
+    env:
+      CC_riscv64imac_unknown_none_elf: clang
+      AR_riscv64imac_unknown_none_elf: llvm-ar
+      CC: clang
+      AR: llvm-ar
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The PR's build runs in this job: no token left in .git/config.
+          persist-credentials: false
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: A C compiler that targets RISC-V, for ckb-std's shim
+        run: sudo apt-get install -y -qq clang llvm
+      # Restore only, with test.yml's key: reuses what main's runs saved and saves nothing.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            tests/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'tests/Cargo.lock') }}
+
+      - name: Each verify_tx in the suite also writes its transaction as a mock
+        run: |
+          # serde_json is in tests/Cargo.lock already, through ckb-testtool.
+          (cd tests && cargo add --quiet serde_json@1)
+          cat >> tests/src/lib.rs <<'RS'
+
+          /// Added on the CI runner by .github/workflows/cycles.yml, never committed:
+          /// `ctx.verify_tx`, and the transaction written to $CKB_CYCLES_MOCKS as a
+          /// ckb-debugger mock named after the suite and the test. At most 8 per test,
+          /// so a property test over a grid adds its first cases, not all of them.
+          #[doc(hidden)]
+          pub fn ckb_cycles_verify(
+              ctx: &Context,
+              tx: &ckb_testtool::ckb_types::core::TransactionView,
+              max_cycles: u64,
+          ) -> Result<u64, ckb_testtool::ckb_error::Error> {
+              let result = ctx.verify_tx(tx, max_cycles);
+              if let Some(dir) = env::var_os("CKB_CYCLES_MOCKS") {
+                  use std::collections::HashMap;
+                  use std::sync::Mutex;
+                  static SEEN: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+                  let exe = env::current_exe().ok();
+                  let suite = exe.as_deref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("tests");
+                  let suite = suite.rsplit_once('-').map_or(suite, |(s, _)| s);
+                  let test = std::thread::current().name().unwrap_or("tx").replace("::", ".");
+                  let name: String = format!("{suite}.{test}")
+                      .chars()
+                      .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+                      .collect();
+                  let n = {
+                      let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                      let n = seen.get_or_insert_with(HashMap::new).entry(name.clone()).or_insert(0);
+                      *n += 1;
+                      *n
+                  };
+                  if n <= 8 {
+                      let dir = PathBuf::from(dir);
+                      fs::create_dir_all(&dir).expect("create $CKB_CYCLES_MOCKS");
+                      let file = dir.join(if n == 1 { format!("{name}.json") } else { format!("{name}-{n}.json") });
+                      let mock = ctx.dump_tx(tx).expect("ckb-testtool could not dump the transaction");
+                      fs::write(&file, serde_json::to_string_pretty(&mock).expect("mock as JSON")).expect("write the mock");
+                  }
+              }
+              result
+          }
+          RS
+          perl -0pi -e 's/\b((?:\w+\.)?ctx)\.verify_tx\(&tx, MAX_CYCLES\)/::tests::ckb_cycles_verify(&$1, &tx, MAX_CYCLES)/g' tests/tests/*.rs
+          if grep -n '\.verify_tx(' tests/tests/*.rs; then
+            echo "::warning::the verify_tx calls above are not in the form this workflow rewrites; their transactions are not measured"
+          fi
+          git diff --stat
+
+      - name: Run the suite, writing the mocks
+        id: mocks
+        run: |
+          mkdir -p target/ckb-cycles-mocks
+          # A failing test is test.yml's to report: the mocks written so far are still measured.
+          CKB_CYCLES_MOCKS="$PWD/target/ckb-cycles-mocks" make test || echo "::warning::make test failed; the cycle report covers the transactions verified before that"
+          n=$(find target/ckb-cycles-mocks -name '*.json' | wc -l)
+          echo "$n mock transactions"
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+
+      # The binaries the suite ran against, built the way `make test` builds them (its
+      # variables and flags, from the Makefile), gathered in target/cycles-bin. The
+      # Action runs the same script again in the PR's checkout and in a checkout of
+      # the base, where it uses the base's Makefile.
+      - name: Build the binaries the suite ran against
+        id: build
+        if: steps.mocks.outputs.count != '0'
+        continue-on-error: true
+        run: |
+          cat > "$RUNNER_TEMP/cycles-build.sh" <<'SH'
+          make -s -f Makefile -f - cycles-bin <<'MAKE'
+          .RECIPEPREFIX := >
+          .PHONY: cycles-bin
+          cycles-bin:
+          > $(CARGO) build --release --target $(TARGET) -p price-cell-type
+          > CELLS_TREASURY_LOCK_HASH=$$(cd tests && $(CARGO) run --quiet --bin treasury-hash) \
+            CELLS_PRICE_CELL_TYPE_HASH=$$(cd tests && $(CARGO) run --quiet --bin price-hash) \
+            CELLS_SALE_LOCK_CODE_HASH=$$(cd tests && $(CARGO) run --quiet --bin sale-code-hash) \
+            $(CARGO) build --release --target $(TARGET) --target-dir $(TEST_DIR)
+          > rm -rf target/cycles-bin && mkdir -p target/cycles-bin
+          > cp $(TEST_DIR)/$(TARGET)/release/account-cell-type $(TEST_DIR)/$(TARGET)/release/account-lock \
+            $(TEST_DIR)/$(TARGET)/release/sale-lock $(PRICE_DIR)/price-cell-type target/cycles-bin/
+          MAKE
+          SH
+          bash -euo pipefail "$RUNNER_TEMP/cycles-build.sh"
+
+      # The ckb-cycle-tools version the Action below runs (its package.json).
+      - name: cycles.json from the mocks
+        id: scan
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        env:
+          npm_config_ignore_scripts: "true"
+        run: |
+          npx --yes -p ckb-cycle-tools@1.9.0 ckb-cycles scan target/ckb-cycles-mocks --binaries target/cycles-bin -o cycles.json
+
+      - uses: luongthanhtung03/ckb-cycles-action@03e76b2f385e3ac867d66227cac7389e9a054041 # v1.1.0
+        if: steps.scan.outcome == 'success'
+        with:
+          config: cycles.json
+          build: bash -euo pipefail "$RUNNER_TEMP/cycles-build.sh"
+          # The cycles.json is generated: the base is measured with it, and the base's binaries.
+          base-config: head
+          comment: false
+          informational: true
+          title: Cycle report (informational)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: cycle-report
+          path: ${{ runner.temp }}/ckb-cycles/comment.md
+          if-no-files-found: ignore
+          retention-days: 1
