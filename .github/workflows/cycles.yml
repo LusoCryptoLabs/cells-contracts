@@ -160,7 +160,7 @@ jobs:
         run: |
           npx --yes -p ckb-cycle-tools@1.9.0 ckb-cycles scan target/ckb-cycles-mocks --binaries target/cycles-bin -o cycles.json
 
-      - uses: luongthanhtung03/ckb-cycles-action@03e76b2f385e3ac867d66227cac7389e9a054041 # v1.1.0
+      - uses: luongthanhtung03/ckb-cycles-action@4b3900a529e46961532b9cc6557cde19d10a5980 # v1.1.1
         if: steps.scan.outcome == 'success'
         with:
           config: cycles.json
